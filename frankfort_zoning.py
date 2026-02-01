@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""
+Frankfort Plan Commission / Zoning Board Monitor
+
+Scrapes agendas, packets, and minutes from the Frankfort IL government site.
+Uses Gemini 2.0 Flash to generate summaries. Tracks processed documents in SQLite.
+"""
+
+import os
+import re
+import sqlite3
+import hashlib
+import tempfile
+from datetime import datetime
+from urllib.parse import urljoin, urlparse, parse_qs
+import argparse
+
+import requests
+from bs4 import BeautifulSoup
+import pdfplumber
+import google.generativeai as genai
+
+
+BASE_URL = "https://www.frankfortil.org/government/committees_commissions/plan_commission_zoning_board/agendas_minutes.php"
+DB_PATH = os.path.join(os.path.dirname(__file__), "frankfort_zoning.db")
+
+
+def init_db():
+    """Initialize SQLite database for tracking processed documents."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS processed_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            url TEXT UNIQUE NOT NULL,
+            url_hash TEXT NOT NULL,
+            doc_type TEXT NOT NULL,
+            meeting_date TEXT,
+            processed_at TEXT NOT NULL,
+            summary TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def is_processed(url: str) -> bool:
+    """Check if a URL has already been processed."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM processed_documents WHERE url = ?", (url,))
+    result = cursor.fetchone()
+    conn.close()
+    return result is not None
+
+
+def mark_processed(url: str, doc_type: str, meeting_date: str, summary: str):
+    """Mark a document as processed and store its summary."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    url_hash = hashlib.sha256(url.encode()).hexdigest()[:16]
+    cursor.execute("""
+        INSERT OR REPLACE INTO processed_documents
+        (url, url_hash, doc_type, meeting_date, processed_at, summary)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (url, url_hash, doc_type, meeting_date, datetime.now().isoformat(), summary))
+    conn.commit()
+    conn.close()
+
+
+def scrape_documents() -> list[dict]:
+    """
+    Scrape the agendas/minutes page and extract all PDF links.
+    Returns list of dicts with: url, doc_type (agenda/packet/minutes), meeting_date
+    """
+    response = requests.get(BASE_URL, timeout=30)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    documents = []
+
+    # Find all PDF links
+    for link in soup.find_all("a", href=True):
+        href = link["href"]
+        text = link.get_text(strip=True).lower()
+
+        if not href.lower().endswith(".pdf") and ".pdf?" not in href.lower():
+            continue
+
+        # Determine document type
+        doc_type = None
+        if "packet" in text:
+            doc_type = "packet"
+        elif "agenda" in text:
+            doc_type = "agenda"
+        elif "minutes" in text:
+            doc_type = "minutes"
+        else:
+            continue  # Skip unknown document types
+
+        # Build full URL
+        full_url = urljoin(BASE_URL, href)
+
+        # Try to extract meeting date from URL or surrounding context
+        meeting_date = extract_meeting_date(href, link)
+
+        documents.append({
+            "url": full_url,
+            "doc_type": doc_type,
+            "meeting_date": meeting_date,
+            "link_text": link.get_text(strip=True)
+        })
+
+    return documents
+
+
+def extract_meeting_date(href: str, link_element) -> str:
+    """Extract meeting date from URL filename or surrounding HTML context."""
+    # Try to find date pattern in URL (e.g., 1.22, 11.13.25, 12.11.25)
+    # Pattern: M.DD or MM.DD or M.DD.YY or MM.DD.YY
+    date_patterns = [
+        r'(\d{1,2})\.(\d{1,2})\.(\d{2,4})',  # M.DD.YY or MM.DD.YYYY
+        r'(\d{1,2})\.(\d{1,2})\s',            # M.DD followed by space
+        r'(\d{1,2})\.(\d{1,2})(?=[^\d])',     # M.DD followed by non-digit
+    ]
+
+    for pattern in date_patterns:
+        match = re.search(pattern, href)
+        if match:
+            groups = match.groups()
+            month = groups[0]
+            day = groups[1]
+            year = groups[2] if len(groups) > 2 else str(datetime.now().year)[-2:]
+
+            # Normalize year
+            if len(year) == 2:
+                year = "20" + year
+
+            return f"{year}-{month.zfill(2)}-{day.zfill(2)}"
+
+    # Try parent element text for date context
+    parent = link_element.find_parent(["tr", "li", "div", "p"])
+    if parent:
+        parent_text = parent.get_text()
+        # Look for date patterns like "January 22, 2026"
+        month_pattern = r'(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),?\s*(\d{4})'
+        match = re.search(month_pattern, parent_text, re.IGNORECASE)
+        if match:
+            month_name = match.group(1)
+            day = match.group(2)
+            year = match.group(3)
+            month_num = datetime.strptime(month_name, "%B").month
+            return f"{year}-{str(month_num).zfill(2)}-{day.zfill(2)}"
+
+    return "unknown"
+
+
+def download_pdf(url: str) -> str:
+    """Download PDF and return extracted text."""
+    response = requests.get(url, timeout=60)
+    response.raise_for_status()
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp.write(response.content)
+        tmp_path = tmp.name
+
+    try:
+        text = ""
+        with pdfplumber.open(tmp_path) as pdf:
+            for page in pdf.pages:
+                page_text = page.extract_text()
+                if page_text:
+                    text += page_text + "\n\n"
+        return text.strip()
+    finally:
+        os.unlink(tmp_path)
+
+
+def summarize_with_gemini(text: str, doc_type: str) -> str:
+    """Use Gemini 2.0 Flash to summarize the document."""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY environment variable not set")
+
+    genai.configure(api_key=api_key)
+    model = genai.GenerativeModel("gemini-2.0-flash")
+
+    if doc_type in ("agenda", "packet"):
+        prompt = f"""You are summarizing a government meeting agenda/packet for the Frankfort IL Plan Commission and Zoning Board.
+
+Provide a TL;DR summary of the upcoming meeting items. Include:
+- Meeting date and time if mentioned
+- Key agenda items and what they concern (zoning changes, permits, developments, etc.)
+- Any public hearing items
+- Notable addresses or projects being discussed
+
+Keep it concise but informative. Use bullet points.
+
+Document text:
+{text[:50000]}"""
+    else:  # minutes
+        prompt = f"""You are summarizing official meeting minutes for the Frankfort IL Plan Commission and Zoning Board.
+
+Provide a digest of what happened at the meeting. Include:
+- Meeting date and attendees (if listed)
+- Key decisions made
+- Final votes on each item (approved/denied/tabled, vote counts if available)
+- Any notable public comments or concerns raised
+- Items continued to future meetings
+
+Keep it concise but capture all important outcomes. Use bullet points.
+
+Document text:
+{text[:50000]}"""
+
+    response = model.generate_content(prompt)
+    return response.text
+
+
+def process_new_documents(doc_types: list[str] = None, dry_run: bool = False) -> list[dict]:
+    """
+    Main function to find and process new documents.
+
+    Args:
+        doc_types: List of document types to process ('agenda', 'packet', 'minutes')
+                   If None, process all types.
+        dry_run: If True, don't mark as processed or generate summaries.
+
+    Returns:
+        List of processed document results.
+    """
+    init_db()
+
+    if doc_types is None:
+        doc_types = ["agenda", "packet", "minutes"]
+
+    print(f"Scraping documents from {BASE_URL}...")
+    all_docs = scrape_documents()
+    print(f"Found {len(all_docs)} total documents")
+
+    # Filter by requested types
+    docs = [d for d in all_docs if d["doc_type"] in doc_types]
+    print(f"Filtered to {len(docs)} documents of types: {doc_types}")
+
+    results = []
+
+    for doc in docs:
+        url = doc["url"]
+
+        if is_processed(url):
+            print(f"  [SKIP] Already processed: {doc['link_text']}")
+            continue
+
+        print(f"  [NEW] {doc['doc_type'].upper()}: {doc['link_text']} ({doc['meeting_date']})")
+
+        if dry_run:
+            results.append({
+                "url": url,
+                "doc_type": doc["doc_type"],
+                "meeting_date": doc["meeting_date"],
+                "summary": "(dry run - no summary generated)",
+                "status": "would_process"
+            })
+            continue
+
+        try:
+            print(f"    Downloading PDF...")
+            text = download_pdf(url)
+
+            if not text.strip():
+                print(f"    [WARN] No text extracted from PDF")
+                summary = "(No text could be extracted from this PDF)"
+            else:
+                print(f"    Extracted {len(text)} characters, summarizing with Gemini...")
+                summary = summarize_with_gemini(text, doc["doc_type"])
+
+            mark_processed(url, doc["doc_type"], doc["meeting_date"], summary)
+
+            results.append({
+                "url": url,
+                "doc_type": doc["doc_type"],
+                "meeting_date": doc["meeting_date"],
+                "summary": summary,
+                "status": "processed"
+            })
+
+            print(f"    [OK] Processed successfully")
+
+        except Exception as e:
+            print(f"    [ERROR] Failed to process: {e}")
+            results.append({
+                "url": url,
+                "doc_type": doc["doc_type"],
+                "meeting_date": doc["meeting_date"],
+                "summary": None,
+                "error": str(e),
+                "status": "error"
+            })
+
+    return results
+
+
+def list_processed(limit: int = 20):
+    """List recently processed documents."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT doc_type, meeting_date, processed_at, url, summary
+        FROM processed_documents
+        ORDER BY processed_at DESC
+        LIMIT ?
+    """, (limit,))
+    rows = cursor.fetchall()
+    conn.close()
+
+    if not rows:
+        print("No processed documents yet.")
+        return
+
+    print(f"\nLast {len(rows)} processed documents:\n")
+    for row in rows:
+        doc_type, meeting_date, processed_at, url, summary = row
+        print(f"[{doc_type.upper()}] Meeting: {meeting_date} | Processed: {processed_at[:10]}")
+        print(f"  URL: {url}")
+        if summary:
+            # Show first 200 chars of summary
+            preview = summary[:200].replace('\n', ' ')
+            print(f"  Summary: {preview}...")
+        print()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Frankfort Plan Commission / Zoning Board document monitor"
+    )
+    subparsers = parser.add_subparsers(dest="command", help="Command to run")
+
+    # Check command
+    check_parser = subparsers.add_parser("check", help="Check for and process new documents")
+    check_parser.add_argument(
+        "--type", "-t",
+        choices=["agenda", "packet", "minutes", "all"],
+        default="all",
+        help="Document type to process (default: all)"
+    )
+    check_parser.add_argument(
+        "--dry-run", "-n",
+        action="store_true",
+        help="Show what would be processed without actually processing"
+    )
+
+    # List command
+    list_parser = subparsers.add_parser("list", help="List processed documents")
+    list_parser.add_argument(
+        "--limit", "-l",
+        type=int,
+        default=20,
+        help="Number of documents to show (default: 20)"
+    )
+
+    # Scrape command (just show what's on the page)
+    scrape_parser = subparsers.add_parser("scrape", help="Scrape and list all documents (no processing)")
+
+    args = parser.parse_args()
+
+    if args.command == "check":
+        doc_types = None if args.type == "all" else [args.type]
+        results = process_new_documents(doc_types=doc_types, dry_run=args.dry_run)
+
+        # Print summaries for newly processed docs
+        processed = [r for r in results if r["status"] == "processed"]
+        if processed:
+            print("\n" + "="*60)
+            print("NEW DOCUMENT SUMMARIES")
+            print("="*60)
+            for r in processed:
+                print(f"\n[{r['doc_type'].upper()}] Meeting Date: {r['meeting_date']}")
+                print(f"URL: {r['url']}")
+                print("-"*40)
+                print(r["summary"])
+                print()
+        else:
+            print("\nNo new documents to process.")
+
+    elif args.command == "list":
+        list_processed(limit=args.limit)
+
+    elif args.command == "scrape":
+        init_db()
+        docs = scrape_documents()
+        print(f"\nFound {len(docs)} documents:\n")
+        for doc in docs:
+            status = "[DONE]" if is_processed(doc["url"]) else "[NEW]"
+            print(f"{status} [{doc['doc_type'].upper():7}] {doc['meeting_date']:12} {doc['link_text']}")
+
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
