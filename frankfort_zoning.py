@@ -247,7 +247,8 @@ Document text:
     return response.text
 
 
-def process_new_documents(doc_types: list[str] = None, dry_run: bool = False) -> list[dict]:
+def process_new_documents(doc_types: list[str] = None, dry_run: bool = False,
+                          limit: int = None, since: str = None) -> list[dict]:
     """
     Main function to find and process new documents.
 
@@ -255,6 +256,8 @@ def process_new_documents(doc_types: list[str] = None, dry_run: bool = False) ->
         doc_types: List of document types to process ('agenda', 'packet', 'minutes')
                    If None, process all types.
         dry_run: If True, don't mark as processed or generate summaries.
+        limit: Maximum number of documents to process.
+        since: Only process documents from this date onwards (YYYY-MM-DD).
 
     Returns:
         List of processed document results.
@@ -272,9 +275,19 @@ def process_new_documents(doc_types: list[str] = None, dry_run: bool = False) ->
     docs = [d for d in all_docs if d["doc_type"] in doc_types]
     print(f"Filtered to {len(docs)} documents of types: {doc_types}")
 
+    # Filter by date if specified
+    if since:
+        docs = [d for d in docs if d["meeting_date"] != "unknown" and d["meeting_date"] >= since]
+        print(f"Filtered to {len(docs)} documents since {since}")
+
     results = []
+    processed_count = 0
 
     for doc in docs:
+        # Check limit
+        if limit and processed_count >= limit:
+            print(f"\nReached limit of {limit} documents")
+            break
         url = doc["url"]
 
         if is_processed(url):
@@ -291,6 +304,7 @@ def process_new_documents(doc_types: list[str] = None, dry_run: bool = False) ->
                 "summary": "(dry run - no summary generated)",
                 "status": "would_process"
             })
+            processed_count += 1
             continue
 
         try:
@@ -320,6 +334,7 @@ def process_new_documents(doc_types: list[str] = None, dry_run: bool = False) ->
 
             print(f"    [OK] Processed successfully")
             print(f"    [OK] Report saved to {report_path}")
+            processed_count += 1
 
         except Exception as e:
             print(f"    [ERROR] Failed to process: {e}")
@@ -426,6 +441,16 @@ def main():
         action="store_true",
         help="Show what would be processed without actually processing"
     )
+    check_parser.add_argument(
+        "--limit",
+        type=int,
+        help="Maximum number of documents to process"
+    )
+    check_parser.add_argument(
+        "--since",
+        type=str,
+        help="Only process documents from this date onwards (YYYY-MM-DD)"
+    )
 
     # List command
     list_parser = subparsers.add_parser("list", help="List processed documents")
@@ -454,7 +479,12 @@ def main():
 
     if args.command == "check":
         doc_types = None if args.type == "all" else [args.type]
-        results = process_new_documents(doc_types=doc_types, dry_run=args.dry_run)
+        results = process_new_documents(
+            doc_types=doc_types,
+            dry_run=args.dry_run,
+            limit=args.limit,
+            since=args.since
+        )
 
         # Print summaries for newly processed docs
         processed = [r for r in results if r["status"] == "processed"]
