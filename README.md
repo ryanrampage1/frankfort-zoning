@@ -18,7 +18,7 @@ export GEMINI_API_KEY='your-key-here'
 List all documents on the page and show which have been processed:
 
 ```bash
-./frankfort_zoning.py scrape
+python3 frankfort_zoning.py scrape
 ```
 
 ### Check for new documents
@@ -26,24 +26,38 @@ Process new documents and generate summaries:
 
 ```bash
 # Dry run - see what would be processed
-./frankfort_zoning.py check --dry-run
+python3 frankfort_zoning.py check --dry-run
 
 # Process all new documents
-./frankfort_zoning.py check
+python3 frankfort_zoning.py check
 
 # Process only agendas
-./frankfort_zoning.py check --type agenda
+python3 frankfort_zoning.py check --type agenda
 
 # Process only minutes
-./frankfort_zoning.py check --type minutes
+python3 frankfort_zoning.py check --type minutes
 ```
 
 ### List processed documents
 View previously processed documents and their summaries:
 
 ```bash
-./frankfort_zoning.py list
-./frankfort_zoning.py list --limit 50
+python3 frankfort_zoning.py list
+python3 frankfort_zoning.py list --limit 50
+```
+
+### Backfill reports
+Export all existing summaries from the database to the `reports/` folder:
+
+```bash
+python3 frankfort_zoning.py backfill
+```
+
+### Reset database
+Clear the database to allow reprocessing all documents:
+
+```bash
+python3 frankfort_zoning.py reset --confirm
 ```
 
 ## How It Works
@@ -55,8 +69,11 @@ View previously processed documents and their summaries:
 5. **Summarizes** using Gemini 2.0 Flash with prompts tailored to document type:
    - **Agendas/Packets**: TL;DR of upcoming meeting items, public hearings, projects
    - **Minutes**: Digest of decisions, final votes, notable comments
+6. **Saves** reports to `reports/` folder (tracked in git)
 
 ## Output
+
+Reports are saved to `reports/YYYY-MM-DD-{type}.md` and tracked in git.
 
 The `check` command returns structured results:
 
@@ -66,6 +83,7 @@ The `check` command returns structured results:
     "doc_type": "minutes",
     "meeting_date": "2026-01-08",
     "summary": "...",
+    "report_path": "reports/2026-01-08-minutes.md",
     "status": "processed"
 }
 ```
@@ -76,5 +94,6 @@ The `check` command returns structured results:
 |------|---------|
 | `frankfort_zoning.py` | Main CLI tool |
 | `frankfort_zoning.db` | SQLite database tracking processed docs |
+| `reports/` | Generated summary reports (tracked in git) |
 | `requirements.txt` | Python dependencies |
 | `setup.sh` | One-shot setup script |

@@ -22,7 +22,11 @@ import google.generativeai as genai
 
 
 BASE_URL = "https://www.frankfortil.org/government/committees_commissions/plan_commission_zoning_board/agendas_minutes.php"
-DB_PATH = os.path.join(os.path.dirname(__file__), "frankfort_zoning.db")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(SCRIPT_DIR, "frankfort_zoning.db")
+REPORTS_DIR = os.path.join(SCRIPT_DIR, "reports")
+
+os.makedirs(REPORTS_DIR, exist_ok=True)
 
 
 def init_db():
@@ -66,6 +70,32 @@ def mark_processed(url: str, doc_type: str, meeting_date: str, summary: str):
     """, (url, url_hash, doc_type, meeting_date, datetime.now().isoformat(), summary))
     conn.commit()
     conn.close()
+
+
+def save_report(doc_type: str, meeting_date: str, summary: str, url: str):
+    """Save a summary report to the reports directory."""
+    if meeting_date == "unknown":
+        filename = f"{doc_type}-unknown-{hashlib.sha256(url.encode()).hexdigest()[:8]}.md"
+    else:
+        filename = f"{meeting_date}-{doc_type}.md"
+
+    filepath = os.path.join(REPORTS_DIR, filename)
+
+    content = f"""# Frankfort Zoning - {doc_type.title()}
+
+**Meeting Date:** {meeting_date}
+**Source:** {url}
+**Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M')}
+
+---
+
+{summary}
+"""
+
+    with open(filepath, 'w') as f:
+        f.write(content)
+
+    return filepath
 
 
 def scrape_documents() -> list[dict]:
@@ -276,15 +306,20 @@ def process_new_documents(doc_types: list[str] = None, dry_run: bool = False) ->
 
             mark_processed(url, doc["doc_type"], doc["meeting_date"], summary)
 
+            # Save report to file
+            report_path = save_report(doc["doc_type"], doc["meeting_date"], summary, url)
+
             results.append({
                 "url": url,
                 "doc_type": doc["doc_type"],
                 "meeting_date": doc["meeting_date"],
                 "summary": summary,
+                "report_path": report_path,
                 "status": "processed"
             })
 
             print(f"    [OK] Processed successfully")
+            print(f"    [OK] Report saved to {report_path}")
 
         except Exception as e:
             print(f"    [ERROR] Failed to process: {e}")
@@ -330,6 +365,48 @@ def list_processed(limit: int = 20):
         print()
 
 
+def backfill_reports():
+    """Export all existing summaries from database to reports folder."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT doc_type, meeting_date, url, summary
+        FROM processed_documents
+        WHERE summary IS NOT NULL AND summary != ''
+        ORDER BY meeting_date DESC
+    """)
+    rows = cursor.fetchall()
+    conn.close()
+
+    if not rows:
+        print("No processed documents with summaries found.")
+        return 0
+
+    count = 0
+    for row in rows:
+        doc_type, meeting_date, url, summary = row
+        report_path = save_report(doc_type, meeting_date, summary, url)
+        print(f"[OK] {report_path}")
+        count += 1
+
+    print(f"\nBackfilled {count} reports to {REPORTS_DIR}")
+    return count
+
+
+def reset_db():
+    """Clear the processed documents database (for reprocessing)."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM processed_documents")
+    conn.commit()
+    count = cursor.rowcount
+    conn.close()
+    print(f"Cleared {count} records from database.")
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Frankfort Plan Commission / Zoning Board document monitor"
@@ -362,6 +439,17 @@ def main():
     # Scrape command (just show what's on the page)
     scrape_parser = subparsers.add_parser("scrape", help="Scrape and list all documents (no processing)")
 
+    # Backfill command
+    backfill_parser = subparsers.add_parser("backfill", help="Export existing summaries to reports folder")
+
+    # Reset command
+    reset_parser = subparsers.add_parser("reset", help="Clear database to allow reprocessing")
+    reset_parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm database reset"
+    )
+
     args = parser.parse_args()
 
     if args.command == "check":
@@ -393,6 +481,16 @@ def main():
         for doc in docs:
             status = "[DONE]" if is_processed(doc["url"]) else "[NEW]"
             print(f"{status} [{doc['doc_type'].upper():7}] {doc['meeting_date']:12} {doc['link_text']}")
+
+    elif args.command == "backfill":
+        backfill_reports()
+
+    elif args.command == "reset":
+        if args.confirm:
+            reset_db()
+        else:
+            print("This will clear all processed document records.")
+            print("Run with --confirm to proceed.")
 
     else:
         parser.print_help()
