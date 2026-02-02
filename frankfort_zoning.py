@@ -21,7 +21,8 @@ import pdfplumber
 import google.generativeai as genai
 
 
-BASE_URL = "https://www.frankfortil.org/government/committees_commissions/plan_commission_zoning_board/agendas_minutes.php"
+PAGE_URL = "https://www.frankfortil.org/government/committees_commissions/plan_commission_zoning_board/agendas_minutes.php"
+CDN_BASE = "https://cms9files.revize.com/villageoffrankfortil/"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(SCRIPT_DIR, "frankfort_zoning.db")
 REPORTS_DIR = os.path.join(SCRIPT_DIR, "reports")
@@ -103,7 +104,7 @@ def scrape_documents() -> list[dict]:
     Scrape the agendas/minutes page and extract all PDF links.
     Returns list of dicts with: url, doc_type (agenda/packet/minutes), meeting_date
     """
-    response = requests.get(BASE_URL, timeout=30)
+    response = requests.get(PAGE_URL, timeout=30)
     response.raise_for_status()
     soup = BeautifulSoup(response.text, "html.parser")
 
@@ -128,8 +129,10 @@ def scrape_documents() -> list[dict]:
         else:
             continue  # Skip unknown document types
 
-        # Build full URL
-        full_url = urljoin(BASE_URL, href)
+        # Build full URL - go directly to CDN, stripping query params for cleaner URLs
+        # The href is relative like "Documents/PCZBA/Agenda.pdf?t=..."
+        pdf_path = href.split('?')[0]  # Remove query string
+        full_url = CDN_BASE + pdf_path
 
         # Try to extract meeting date from URL or surrounding context
         meeting_date = extract_meeting_date(href, link)
@@ -265,9 +268,9 @@ def process_new_documents(doc_types: list[str] = None, dry_run: bool = False,
     init_db()
 
     if doc_types is None:
-        doc_types = ["agenda", "packet", "minutes"]
+        doc_types = ["agenda", "minutes"]  # packets excluded by default (too large)
 
-    print(f"Scraping documents from {BASE_URL}...")
+    print(f"Scraping documents from {PAGE_URL}...")
     all_docs = scrape_documents()
     print(f"Found {len(all_docs)} total documents")
 
@@ -433,8 +436,8 @@ def main():
     check_parser.add_argument(
         "--type", "-t",
         choices=["agenda", "packet", "minutes", "all"],
-        default="all",
-        help="Document type to process (default: all)"
+        default=None,
+        help="Document type to process (default: agenda+minutes, use 'all' to include packets)"
     )
     check_parser.add_argument(
         "--dry-run", "-n",
@@ -478,7 +481,12 @@ def main():
     args = parser.parse_args()
 
     if args.command == "check":
-        doc_types = None if args.type == "all" else [args.type]
+        if args.type == "all":
+            doc_types = ["agenda", "packet", "minutes"]
+        elif args.type:
+            doc_types = [args.type]
+        else:
+            doc_types = None  # uses default: agenda + minutes
         results = process_new_documents(
             doc_types=doc_types,
             dry_run=args.dry_run,
