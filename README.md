@@ -1,6 +1,6 @@
 # Frankfort Zoning Monitor
 
-Monitors the Frankfort IL Plan Commission / Zoning Board for new agendas and meeting minutes. Uses Gemini 2.0 Flash to generate summaries.
+Monitors the Frankfort IL Plan Commission / Zoning Board for new agendas and meeting minutes. Uses Gemini 2.5 Flash to generate summaries.
 
 ## Setup
 
@@ -57,7 +57,7 @@ python3 frankfort_zoning.py reset --confirm
 1. Scrapes the [agendas/minutes page](https://www.frankfortil.org/government/committees_commissions/plan_commission_zoning_board/agendas_minutes.php)
 2. Downloads new PDFs (checks DB to skip already-processed)
 3. Extracts text with pdfplumber
-4. Summarizes with Gemini 2.0 Flash
+4. Summarizes with Gemini 2.5 Flash
 5. Saves reports to `reports/` and tracks in SQLite DB
 
 ## Output

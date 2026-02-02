@@ -41,7 +41,7 @@ A specialized automation tool that monitors the Village of Frankfort, IL website
 
 ### **D. AI Summarization (The "Affordable LLM" Layer)**
 
-* **Model Recommendation:** gemini-2.0-flash.  
+* **Model Recommendation:** gemini-2.5-flash.  
 * **Prompt Strategy:**  
   * **For Job 1:** "Identify only the project titles and the nature of the request. Keep it under 100 words."  
   * **For Job 2:** "Identify the final vote for each item and the primary reasons for approval or concern. Format as an easily digestible digest."
@@ -72,7 +72,7 @@ A specialized automation tool that monitors the Village of Frankfort, IL website
 
 ### **Phase 3: AI & Automation**
 
-* ![][image1]Set up Gemini 2.0 Flash integration with specific prompts for "Preview" vs "Results."  
+* ![][image1]Set up Gemini 2.5 Flash integration with specific prompts for "Preview" vs "Results."  
 * ![][image1]Configure GitHub Actions to run the script on a schedule (e.g., Mondays and Fridays).
 
 ## **6\. Sample Prompt for the AI Developer**
@@ -84,6 +84,6 @@ The tool needs two jobs:
 1. **Agenda Job:** When a new 'Agenda' or 'Packet' is found, send a one-time TL;DR of upcoming meeting items.  
 2. **Minutes Job:** When a new 'Minutes' file is posted, generate a digest of what happened and the final votes.
 
-Use Gemini 2.0 Flash for both. Use a SQLite database to track URLs so each document is only summarized once. Output to a Slack webhook or email."
+Use Gemini 2.5 Flash for both. Use a SQLite database to track URLs so each document is only summarized once. Output to a Slack webhook or email."
 
 [image1]: <data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAmEAAAAgCAYAAABabq+rAAAAYklEQVR4Xu3BMQEAAADCoPVPbQhfoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOA3MK8AAUiu5yYAAAAASUVORK5CYII=>

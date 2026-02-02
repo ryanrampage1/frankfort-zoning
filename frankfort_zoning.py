@@ -216,7 +216,7 @@ def summarize_with_gemini(text: str, doc_type: str) -> str:
         raise ValueError("GEMINI_API_KEY environment variable not set")
 
     genai.configure(api_key=api_key)
-    model = genai.GenerativeModel("gemini-2.0-flash")
+    model = genai.GenerativeModel("gemini-2.5-flash")
 
     if doc_type in ("agenda", "packet"):
         prompt = f"""You are summarizing a government meeting agenda/packet for the Frankfort IL Plan Commission and Zoning Board.
