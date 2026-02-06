@@ -34,6 +34,22 @@ python3 frankfort_zoning.py check --since 2025-01-01
 python3 frankfort_zoning.py check --limit 10
 ```
 
+### Analyze historical vote outcomes (approve vs reject)
+Extract proposal-level outcomes from historical **minutes**, store them in SQLite, and print counts:
+
+```bash
+# One-shot run for rolling past year (default window)
+python3 vote_analysis.py
+
+# Explicit one-year window + CSV export
+python3 vote_analysis.py \
+  --since 2025-02-06 \
+  --export-csv reports/vote-decisions-2026-02-06.csv
+
+# Reanalyze already-scanned minutes
+python3 vote_analysis.py --reanalyze
+```
+
 ### List what's available
 ```bash
 # Show all documents on site (no processing)
@@ -65,6 +81,41 @@ python3 frankfort_zoning.py reset --confirm
 Reports are saved to `reports/YYYY-MM-DD-{type}.md`:
 - **Agendas**: TL;DR of upcoming meeting items, public hearings, projects
 - **Minutes**: Decisions made, votes, public comments
+
+Vote analysis data is stored in SQLite table `vote_decisions` and can optionally be exported as CSV.
+
+## Database Schema
+
+### `processed_documents`
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | INTEGER | Primary key |
+| `url` | TEXT | Unique, not null |
+| `url_hash` | TEXT | Not null |
+| `doc_type` | TEXT | Not null (`agenda`, `packet`, `minutes`) |
+| `meeting_date` | TEXT | `YYYY-MM-DD` when detected |
+| `processed_at` | TEXT | ISO timestamp, not null |
+| `summary` | TEXT | Gemini summary markdown/text |
+
+### `vote_decisions`
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | INTEGER | Primary key |
+| `source_url` | TEXT | Not null |
+| `meeting_date` | TEXT | `YYYY-MM-DD` when detected |
+| `proposal_title` | TEXT | Not null |
+| `outcome` | TEXT | Not null (`approved`, `rejected`, `tabled`, `continued`, `other`) |
+| `vote_tally` | TEXT | Optional |
+| `reasoning` | TEXT | Optional |
+| `excerpt` | TEXT | Optional |
+| `model_name` | TEXT | Not null |
+| `analyzed_at` | TEXT | ISO timestamp, not null |
+
+Constraints/indexes on `vote_decisions`:
+- `UNIQUE(source_url, proposal_title, outcome, vote_tally)`
+- `INDEX idx_vote_decisions_date_outcome(meeting_date, outcome)`
 
 ## Files
 
