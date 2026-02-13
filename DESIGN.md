@@ -16,7 +16,7 @@ A specialized automation tool that monitors the Village of Frankfort, IL website
 
 * **Logic:** A Python-based script using BeautifulSoup or Playwright.  
 * **Frequency:** Runs twice weekly (e.g., Monday to catch upcoming Agendas and Friday to catch Minutes/Packets from the previous night).  
-* **State Management:** Maintain a simple local database (SQLite) to track URLs already processed for both Agendas and Minutes to ensure "one-time-only" notifications.
+* **State Management:** Use Supabase tables to track URLs already processed for both Agendas and Minutes to ensure "one-time-only" notifications.
 
 ### **B. PDF Processing**
 
@@ -55,7 +55,7 @@ A specialized automation tool that monitors the Village of Frankfort, IL website
 * **Language:** Python 3.10+  
 * **Infrastructure:** Github Actions (Free tier for cron jobs).  
 * **LLM API:** Google Gemini API.  
-* **Storage:** SQLite (to track agenda\_processed and minutes\_processed separately).
+* **Storage:** Supabase Postgres (to track agenda\_processed and minutes\_processed separately).
 
 ## **5\. Implementation Task List (for the AI Builder)**
 
@@ -63,7 +63,7 @@ A specialized automation tool that monitors the Village of Frankfort, IL website
 
 * ![][image1]Create a script to navigate to the Frankfort Plan Commission page.  
 * ![][image1]Implement logic to distinguish between "Agenda/Packet" links and "Minutes" links.  
-* ![][image1]Check SQLite to ensure the specific URL has not been processed yet.
+* ![][image1]Check Supabase to ensure the specific URL has not been processed yet.
 
 ### **Phase 2: Job-Specific Processing**
 
@@ -84,6 +84,6 @@ The tool needs two jobs:
 1. **Agenda Job:** When a new 'Agenda' or 'Packet' is found, send a one-time TL;DR of upcoming meeting items.  
 2. **Minutes Job:** When a new 'Minutes' file is posted, generate a digest of what happened and the final votes.
 
-Use Gemini 2.5 Flash for both. Use a SQLite database to track URLs so each document is only summarized once. Output to a Slack webhook or email."
+Use Gemini 2.5 Flash for both. Use Supabase to track URLs so each document is only summarized once. Output to a Slack webhook or email."
 
 [image1]: <data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAmEAAAAgCAYAAABabq+rAAAAYklEQVR4Xu3BMQEAAADCoPVPbQhfoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOA3MK8AAUiu5yYAAAAASUVORK5CYII=>

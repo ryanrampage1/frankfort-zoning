@@ -3,56 +3,34 @@
 Frankfort Plan Commission / Zoning Board vote outcome analyzer.
 
 Uses frankfort_zoning.py for scraping and PDF extraction, then extracts
-proposal-level outcomes from minutes and stores them in SQLite.
+proposal-level outcomes from minutes and stores them in Supabase.
 """
 
 import argparse
 import csv
 import json
 import re
-import sqlite3
 from datetime import datetime, timedelta
 
 from frankfort_zoning import (
-    DB_PATH,
     PAGE_URL,
     download_pdf,
+    ensure_supabase_table,
     generate_gemini_content,
     init_db,
     scrape_documents,
+    supabase_select_all,
+    supabase_request,
+    utc_now_iso,
 )
+
+TABLE_VOTE_DECISIONS = "vote_decisions"
 
 
 def init_vote_db():
-    """Ensure vote_decisions table exists."""
+    """Ensure vote_decisions table exists in Supabase."""
     init_db()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS vote_decisions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_url TEXT NOT NULL,
-            meeting_date TEXT,
-            proposal_title TEXT NOT NULL,
-            outcome TEXT NOT NULL,
-            vote_tally TEXT,
-            reasoning TEXT,
-            excerpt TEXT,
-            model_name TEXT NOT NULL,
-            analyzed_at TEXT NOT NULL,
-            UNIQUE(source_url, proposal_title, outcome, vote_tally)
-        )
-        """
-    )
-    cursor.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_vote_decisions_date_outcome
-        ON vote_decisions(meeting_date, outcome)
-        """
-    )
-    conn.commit()
-    conn.close()
+    ensure_supabase_table(TABLE_VOTE_DECISIONS)
 
 
 def _extract_json_payload(raw_text: str):
@@ -145,97 +123,97 @@ Minutes text:
 
 def is_vote_analyzed(url: str) -> bool:
     """Check if vote decisions were already extracted for a document URL."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM vote_decisions WHERE source_url = ? LIMIT 1", (url,))
-    found = cursor.fetchone() is not None
-    conn.close()
-    return found
+    rows = supabase_request(
+        "GET",
+        TABLE_VOTE_DECISIONS,
+        params={"select": "id", "source_url": f"eq.{url}", "limit": 1},
+    ) or []
+    return bool(rows)
 
 
 def save_vote_decisions(url: str, meeting_date: str, decisions: list[dict], model_name: str):
-    """Persist extracted vote decisions to SQLite."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM vote_decisions WHERE source_url = ?", (url,))
+    """Persist extracted vote decisions to Supabase."""
+    supabase_request(
+        "DELETE",
+        TABLE_VOTE_DECISIONS,
+        params={"source_url": f"eq.{url}"},
+        prefer="return=minimal",
+    )
 
+    if not decisions:
+        return
+
+    analyzed_at = utc_now_iso()
+    payload = []
     for decision in decisions:
-        cursor.execute(
-            """
-            INSERT OR IGNORE INTO vote_decisions
-            (source_url, meeting_date, proposal_title, outcome, vote_tally, reasoning, excerpt, model_name, analyzed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                url,
-                meeting_date,
-                decision["proposal_title"],
-                decision["outcome"],
-                decision.get("vote_tally"),
-                decision.get("reasoning"),
-                decision.get("excerpt"),
-                model_name,
-                datetime.now().isoformat(),
-            ),
+        payload.append(
+            {
+                "source_url": url,
+                "meeting_date": meeting_date,
+                "proposal_title": decision["proposal_title"],
+                "outcome": decision["outcome"],
+                "vote_tally": decision.get("vote_tally"),
+                "reasoning": decision.get("reasoning"),
+                "excerpt": decision.get("excerpt"),
+                "model_name": model_name,
+                "analyzed_at": analyzed_at,
+            }
         )
 
-    conn.commit()
-    conn.close()
+    supabase_request(
+        "POST",
+        TABLE_VOTE_DECISIONS,
+        json_payload=payload,
+        prefer="return=minimal",
+    )
 
 
 def get_vote_outcome_counts(since: str) -> dict:
     """Return aggregate vote counts by outcome since a date (inclusive)."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        SELECT outcome, COUNT(*)
-        FROM vote_decisions
-        WHERE meeting_date IS NOT NULL
-          AND meeting_date != 'unknown'
-          AND meeting_date >= ?
-        GROUP BY outcome
-        """,
-        (since,),
+    rows = supabase_select_all(
+        TABLE_VOTE_DECISIONS,
+        select="meeting_date,outcome,source_url",
+        order="meeting_date.desc",
     )
-    rows = cursor.fetchall()
+    filtered = [
+        row for row in rows
+        if row.get("meeting_date")
+        and row.get("meeting_date") != "unknown"
+        and row.get("meeting_date") >= since
+    ]
 
-    cursor.execute(
-        """
-        SELECT COUNT(DISTINCT source_url)
-        FROM vote_decisions
-        WHERE meeting_date IS NOT NULL
-          AND meeting_date != 'unknown'
-          AND meeting_date >= ?
-        """,
-        (since,),
-    )
-    meetings = cursor.fetchone()[0] or 0
-    conn.close()
-
-    counts = {outcome: count for outcome, count in rows}
-    counts["meetings"] = meetings
-    counts["total"] = sum(count for _, count in rows)
+    counts: dict[str, int] = {}
+    for row in filtered:
+        outcome = str(row.get("outcome") or "other")
+        counts[outcome] = counts.get(outcome, 0) + 1
+    counts["meetings"] = len({row.get("source_url") for row in filtered if row.get("source_url")})
+    counts["total"] = len(filtered)
     return counts
 
 
 def export_vote_decisions_csv(since: str, output_path: str):
     """Export vote decisions since a date to CSV."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        SELECT meeting_date, proposal_title, outcome, vote_tally, reasoning, excerpt, source_url, analyzed_at
-        FROM vote_decisions
-        WHERE meeting_date IS NOT NULL
-          AND meeting_date != 'unknown'
-          AND meeting_date >= ?
-        ORDER BY meeting_date DESC, proposal_title ASC
-        """,
-        (since,),
+    rows = supabase_select_all(
+        TABLE_VOTE_DECISIONS,
+        select="meeting_date,proposal_title,outcome,vote_tally,reasoning,excerpt,source_url,analyzed_at",
+        order="meeting_date.desc,proposal_title.asc",
     )
-    rows = cursor.fetchall()
-    conn.close()
+    filtered_rows = [
+        (
+            row.get("meeting_date"),
+            row.get("proposal_title"),
+            row.get("outcome"),
+            row.get("vote_tally"),
+            row.get("reasoning"),
+            row.get("excerpt"),
+            row.get("source_url"),
+            row.get("analyzed_at"),
+        )
+        for row in rows
+        if row.get("meeting_date")
+        and row.get("meeting_date") != "unknown"
+        and row.get("meeting_date") >= since
+    ]
 
     with open(output_path, "w", newline="") as f:
         writer = csv.writer(f)
@@ -251,30 +229,32 @@ def export_vote_decisions_csv(since: str, output_path: str):
                 "analyzed_at",
             ]
         )
-        writer.writerows(rows)
+        writer.writerows(filtered_rows)
 
-    return len(rows)
+    return len(filtered_rows)
 
 
 def get_rejected_projects(since: str) -> list[tuple]:
     """Return rejected projects since date."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        SELECT meeting_date, proposal_title, COALESCE(vote_tally, ''), source_url
-        FROM vote_decisions
-        WHERE meeting_date IS NOT NULL
-          AND meeting_date != 'unknown'
-          AND meeting_date >= ?
-          AND outcome = 'rejected'
-        ORDER BY meeting_date DESC, proposal_title ASC
-        """,
-        (since,),
+    rows = supabase_select_all(
+        TABLE_VOTE_DECISIONS,
+        select="meeting_date,proposal_title,vote_tally,source_url,outcome",
+        order="meeting_date.desc,proposal_title.asc",
     )
-    rows = cursor.fetchall()
-    conn.close()
-    return rows
+    filtered_rows = [
+        (
+            row.get("meeting_date"),
+            row.get("proposal_title"),
+            row.get("vote_tally") or "",
+            row.get("source_url"),
+        )
+        for row in rows
+        if row.get("meeting_date")
+        and row.get("meeting_date") != "unknown"
+        and row.get("meeting_date") >= since
+        and row.get("outcome") == "rejected"
+    ]
+    return filtered_rows
 
 
 def analyze_votes(since: str = None, limit: int = None, reanalyze: bool = False, dry_run: bool = False) -> dict:

@@ -3,16 +3,16 @@
 Frankfort Plan Commission / Zoning Board Monitor
 
 Scrapes agendas, packets, and minutes from the Frankfort IL government site.
-Uses Gemini 2.0 Flash to generate summaries. Tracks processed documents in SQLite.
+Uses Gemini 2.5 Flash to generate summaries. Tracks processed documents in Supabase.
 """
 
 import os
 import re
-import sqlite3
 import hashlib
 import tempfile
 from datetime import datetime
 import argparse
+from typing import Any
 
 import requests
 from bs4 import BeautifulSoup
@@ -22,54 +22,170 @@ import pdfplumber
 PAGE_URL = "https://www.frankfortil.org/government/committees_commissions/plan_commission_zoning_board/agendas_minutes.php"
 CDN_BASE = "https://cms9files.revize.com/villageoffrankfortil/"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(SCRIPT_DIR, "frankfort_zoning.db")
 REPORTS_DIR = os.path.join(SCRIPT_DIR, "reports")
 DISCORD_MAX_MESSAGE_LEN = 1900
+SUPABASE_SCHEMA = os.environ.get("SUPABASE_SCHEMA", "public")
+SUPABASE_SETUP_HINT = "frankfort-zoning/supabase-schema.sql"
+TABLE_PROCESSED_DOCUMENTS = "processed_documents"
+_TABLE_VALIDATION_CACHE: set[str] = set()
 
 os.makedirs(REPORTS_DIR, exist_ok=True)
 
 
-def init_db():
-    """Initialize SQLite database for tracking processed documents."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS processed_documents (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            url TEXT UNIQUE NOT NULL,
-            url_hash TEXT NOT NULL,
-            doc_type TEXT NOT NULL,
-            meeting_date TEXT,
-            processed_at TEXT NOT NULL,
-            summary TEXT
+def utc_now_iso() -> str:
+    """Return a UTC ISO timestamp with trailing Z."""
+    return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+
+
+def _get_supabase_settings() -> tuple[str, str]:
+    """Load required Supabase connection settings from environment."""
+    supabase_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    service_role_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not supabase_url or not service_role_key:
+        raise RuntimeError(
+            "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set. "
+            f"See {SUPABASE_SETUP_HINT} for schema setup."
         )
-    """)
-    conn.commit()
-    conn.close()
+    return supabase_url, service_role_key
+
+
+def supabase_request(
+    method: str,
+    table_name: str,
+    *,
+    params: dict[str, Any] | None = None,
+    json_payload: dict[str, Any] | list[dict[str, Any]] | None = None,
+    prefer: str | None = None,
+    timeout: int = 30,
+):
+    """Run a request against the Supabase REST API for a table."""
+    supabase_url, service_role_key = _get_supabase_settings()
+    endpoint = f"{supabase_url}/rest/v1/{table_name}"
+    headers = {
+        "apikey": service_role_key,
+        "Authorization": f"Bearer {service_role_key}",
+        "Accept": "application/json",
+        "Accept-Profile": SUPABASE_SCHEMA,
+        "Content-Profile": SUPABASE_SCHEMA,
+    }
+    if prefer:
+        headers["Prefer"] = prefer
+
+    normalized_params = {k: str(v) for k, v in (params or {}).items()}
+    response = requests.request(
+        method=method,
+        url=endpoint,
+        headers=headers,
+        params=normalized_params,
+        json=json_payload,
+        timeout=timeout,
+    )
+    if response.status_code >= 400:
+        detail = response.text.strip()
+        try:
+            payload = response.json()
+            if isinstance(payload, dict):
+                detail = payload.get("message") or payload.get("hint") or payload.get("details") or detail
+        except ValueError:
+            pass
+        raise RuntimeError(f"Supabase {method} {table_name} failed ({response.status_code}): {detail}")
+
+    if not response.text.strip():
+        return None
+
+    try:
+        return response.json()
+    except ValueError:
+        return response.text
+
+
+def ensure_supabase_table(table_name: str):
+    """Validate table access early and provide a setup hint if missing."""
+    if table_name in _TABLE_VALIDATION_CACHE:
+        return
+    try:
+        supabase_request("GET", table_name, params={"select": "id", "limit": 1})
+    except RuntimeError as exc:
+        if "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set" in str(exc):
+            raise
+        raise RuntimeError(
+            f"Supabase table '{table_name}' is missing or inaccessible. "
+            f"Apply {SUPABASE_SETUP_HINT} in your Supabase project first."
+        ) from exc
+    _TABLE_VALIDATION_CACHE.add(table_name)
+
+
+def supabase_select_all(
+    table_name: str,
+    *,
+    select: str,
+    order: str | None = None,
+    filters: dict[str, Any] | None = None,
+    page_size: int = 1000,
+    max_rows: int = 20000,
+) -> list[dict[str, Any]]:
+    """Page through Supabase REST results and return rows as dictionaries."""
+    all_rows: list[dict[str, Any]] = []
+    offset = 0
+
+    while True:
+        params: dict[str, Any] = {
+            "select": select,
+            "limit": page_size,
+            "offset": offset,
+        }
+        if order:
+            params["order"] = order
+        if filters:
+            params.update(filters)
+
+        batch = supabase_request("GET", table_name, params=params) or []
+        if not isinstance(batch, list):
+            raise RuntimeError(f"Unexpected Supabase response type for {table_name}: {type(batch)}")
+
+        all_rows.extend(batch)
+        if len(batch) < page_size or len(all_rows) >= max_rows:
+            break
+        offset += page_size
+
+    return all_rows
+
+
+def init_db():
+    """Validate Supabase table access for tracking processed documents."""
+    ensure_supabase_table(TABLE_PROCESSED_DOCUMENTS)
 
 
 def is_processed(url: str) -> bool:
     """Check if a URL has already been processed."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM processed_documents WHERE url = ?", (url,))
-    result = cursor.fetchone()
-    conn.close()
-    return result is not None
+    init_db()
+    rows = supabase_request(
+        "GET",
+        TABLE_PROCESSED_DOCUMENTS,
+        params={"select": "url", "url": f"eq.{url}", "limit": 1},
+    ) or []
+    return bool(rows)
 
 
 def mark_processed(url: str, doc_type: str, meeting_date: str, summary: str):
-    """Mark a document as processed and store its summary."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+    """Mark a document as processed and store its summary in Supabase."""
+    init_db()
     url_hash = hashlib.sha256(url.encode()).hexdigest()[:16]
-    cursor.execute("""
-        INSERT OR REPLACE INTO processed_documents
-        (url, url_hash, doc_type, meeting_date, processed_at, summary)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (url, url_hash, doc_type, meeting_date, datetime.now().isoformat(), summary))
-    conn.commit()
-    conn.close()
+    payload = [{
+        "url": url,
+        "url_hash": url_hash,
+        "doc_type": doc_type,
+        "meeting_date": meeting_date,
+        "processed_at": utc_now_iso(),
+        "summary": summary,
+    }]
+    supabase_request(
+        "POST",
+        TABLE_PROCESSED_DOCUMENTS,
+        params={"on_conflict": "url"},
+        json_payload=payload,
+        prefer="resolution=merge-duplicates,return=minimal",
+    )
 
 
 def save_report(doc_type: str, meeting_date: str, summary: str, url: str):
@@ -389,24 +505,27 @@ def process_new_documents(doc_types: list[str] = None, dry_run: bool = False,
 def list_processed(limit: int = 20):
     """List recently processed documents."""
     init_db()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT doc_type, meeting_date, processed_at, url, summary
-        FROM processed_documents
-        ORDER BY processed_at DESC
-        LIMIT ?
-    """, (limit,))
-    rows = cursor.fetchall()
-    conn.close()
+    rows = supabase_request(
+        "GET",
+        TABLE_PROCESSED_DOCUMENTS,
+        params={
+            "select": "doc_type,meeting_date,processed_at,url,summary",
+            "order": "processed_at.desc",
+            "limit": limit,
+        },
+    ) or []
 
-    if not rows:
+    if not isinstance(rows, list) or not rows:
         print("No processed documents yet.")
         return
 
     print(f"\nLast {len(rows)} processed documents:\n")
     for row in rows:
-        doc_type, meeting_date, processed_at, url, summary = row
+        doc_type = row.get("doc_type", "")
+        meeting_date = row.get("meeting_date", "unknown")
+        processed_at = row.get("processed_at", "")
+        url = row.get("url", "")
+        summary = row.get("summary", "")
         print(f"[{doc_type.upper()}] Meeting: {meeting_date} | Processed: {processed_at[:10]}")
         print(f"  URL: {url}")
         if summary:
@@ -417,26 +536,25 @@ def list_processed(limit: int = 20):
 
 
 def backfill_reports():
-    """Export all existing summaries from database to reports folder."""
+    """Export all existing summaries from Supabase to reports folder."""
     init_db()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT doc_type, meeting_date, url, summary
-        FROM processed_documents
-        WHERE summary IS NOT NULL AND summary != ''
-        ORDER BY meeting_date DESC
-    """)
-    rows = cursor.fetchall()
-    conn.close()
+    rows = supabase_select_all(
+        TABLE_PROCESSED_DOCUMENTS,
+        select="doc_type,meeting_date,url,summary",
+        order="meeting_date.desc",
+    )
+    filtered_rows = [r for r in rows if (r.get("summary") or "").strip()]
 
-    if not rows:
+    if not filtered_rows:
         print("No processed documents with summaries found.")
         return 0
 
     count = 0
-    for row in rows:
-        doc_type, meeting_date, url, summary = row
+    for row in filtered_rows:
+        doc_type = row.get("doc_type", "unknown")
+        meeting_date = row.get("meeting_date", "unknown")
+        url = row.get("url", "")
+        summary = row.get("summary", "")
         report_path = save_report(doc_type, meeting_date, summary, url)
         print(f"[OK] {report_path}")
         count += 1
@@ -446,15 +564,21 @@ def backfill_reports():
 
 
 def reset_db():
-    """Clear the processed documents database (for reprocessing)."""
+    """Clear the processed documents table (for reprocessing)."""
     init_db()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM processed_documents")
-    conn.commit()
-    count = cursor.rowcount
-    conn.close()
-    print(f"Cleared {count} records from database.")
+    existing_rows = supabase_select_all(TABLE_PROCESSED_DOCUMENTS, select="id")
+    count = len(existing_rows)
+    if count == 0:
+        print("Cleared 0 records from Supabase.")
+        return 0
+
+    supabase_request(
+        "DELETE",
+        TABLE_PROCESSED_DOCUMENTS,
+        params={"id": "gt.0"},
+        prefer="return=minimal",
+    )
+    print(f"Cleared {count} records from Supabase.")
     return count
 
 
@@ -557,11 +681,11 @@ def main():
     backfill_parser = subparsers.add_parser("backfill", help="Export existing summaries to reports folder")
 
     # Reset command
-    reset_parser = subparsers.add_parser("reset", help="Clear database to allow reprocessing")
+    reset_parser = subparsers.add_parser("reset", help="Clear Supabase state to allow reprocessing")
     reset_parser.add_argument(
         "--confirm",
         action="store_true",
-        help="Confirm database reset"
+        help="Confirm Supabase state reset"
     )
 
     args = parser.parse_args()
@@ -619,7 +743,7 @@ def main():
         if args.confirm:
             reset_db()
         else:
-            print("This will clear all processed document records.")
+            print("This will clear all processed document records in Supabase.")
             print("Run with --confirm to proceed.")
 
     else:
