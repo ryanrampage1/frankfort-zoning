@@ -13,9 +13,14 @@ import re
 import sqlite3
 from datetime import datetime, timedelta
 
-import google.generativeai as genai
-
-from frankfort_zoning import DB_PATH, PAGE_URL, download_pdf, init_db, scrape_documents
+from frankfort_zoning import (
+    DB_PATH,
+    PAGE_URL,
+    download_pdf,
+    generate_gemini_content,
+    init_db,
+    scrape_documents,
+)
 
 
 def init_vote_db():
@@ -70,15 +75,7 @@ def _extract_json_payload(raw_text: str):
 
 def extract_vote_decisions_with_gemini(text: str) -> list[dict]:
     """Extract per-proposal vote decisions from minutes text using Gemini."""
-    import os
-
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY environment variable not set")
-
-    genai.configure(api_key=api_key)
     model_name = "gemini-2.5-flash"
-    model = genai.GenerativeModel(model_name)
 
     prompt = f"""You analyze municipal zoning meeting minutes.
 
@@ -110,8 +107,8 @@ Minutes text:
     payload = None
     for attempt in range(1, 4):
         try:
-            response = model.generate_content(prompt)
-            payload = _extract_json_payload(response.text)
+            response_text = generate_gemini_content(prompt, model_name=model_name)
+            payload = _extract_json_payload(response_text)
             break
         except Exception as e:
             last_error = e

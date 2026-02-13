@@ -6,7 +6,7 @@ Monitors the Frankfort IL Plan Commission / Zoning Board for new agendas and mee
 
 ```bash
 # Install dependencies
-pip3 install requests beautifulsoup4 pdfplumber google-generativeai
+pip3 install requests beautifulsoup4 pdfplumber google-genai
 
 # Set your Gemini API key
 export GEMINI_API_KEY='your-key-here'

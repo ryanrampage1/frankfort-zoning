@@ -17,7 +17,6 @@ import argparse
 import requests
 from bs4 import BeautifulSoup
 import pdfplumber
-import google.generativeai as genai
 
 
 PAGE_URL = "https://www.frankfortil.org/government/committees_commissions/plan_commission_zoning_board/agendas_minutes.php"
@@ -209,15 +208,50 @@ def download_pdf(url: str) -> str:
         os.unlink(tmp_path)
 
 
-def summarize_with_gemini(text: str, doc_type: str) -> str:
-    """Use Gemini 2.0 Flash to summarize the document."""
+def _extract_gemini_text(response) -> str:
+    """Extract text from a google-genai response object."""
+    direct_text = getattr(response, "text", None)
+    if direct_text:
+        return direct_text.strip()
+
+    text_parts = []
+    candidates = getattr(response, "candidates", None) or []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        if not content:
+            continue
+        for part in getattr(content, "parts", None) or []:
+            part_text = getattr(part, "text", None)
+            if part_text:
+                text_parts.append(part_text)
+
+    fallback_text = "\n".join(text_parts).strip()
+    if fallback_text:
+        return fallback_text
+
+    raise ValueError("Gemini returned an empty response")
+
+
+def generate_gemini_content(prompt: str, model_name: str = "gemini-2.5-flash") -> str:
+    """Generate text from Gemini using the google-genai SDK."""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("GEMINI_API_KEY environment variable not set")
 
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel("gemini-2.5-flash")
+    try:
+        from google import genai
+    except ImportError as exc:
+        raise RuntimeError(
+            "google-genai is required for summaries. Install dependencies from frankfort-zoning/requirements.txt."
+        ) from exc
 
+    client = genai.Client(api_key=api_key)
+    response = client.models.generate_content(model=model_name, contents=prompt)
+    return _extract_gemini_text(response)
+
+
+def summarize_with_gemini(text: str, doc_type: str) -> str:
+    """Use Gemini 2.0 Flash to summarize the document."""
     if doc_type in ("agenda", "packet"):
         prompt = f"""You are summarizing a government meeting agenda/packet for the Frankfort IL Plan Commission and Zoning Board.
 
@@ -246,8 +280,7 @@ Keep it concise but capture all important outcomes. Use bullet points.
 Document text:
 {text[:50000]}"""
 
-    response = model.generate_content(prompt)
-    return response.text
+    return generate_gemini_content(prompt, model_name="gemini-2.5-flash")
 
 
 def process_new_documents(doc_types: list[str] = None, dry_run: bool = False,
