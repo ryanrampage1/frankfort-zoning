@@ -169,7 +169,7 @@ Constraints/indexes on `vote_decisions`:
 A workflow is included at `.github/workflows/frankfort-zoning-daily.yml`.
 
 What it does:
-- Runs every day at **3:00 PM America/Chicago** (DST-safe schedule gate).
+- Runs every day at **3:00 PM CST / 4:00 PM CDT**.
 - Executes `./scripts/frankfort-zoning-check.sh check`.
 - Sends updates to Discord via webhook.
 - Persists state directly in Supabase.
