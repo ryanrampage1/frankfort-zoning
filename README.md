@@ -126,6 +126,7 @@ RLS is enabled on both tables with service-role-only policies for automation wri
 | `meeting_date` | TEXT | `YYYY-MM-DD` when detected |
 | `processed_at` | `timestamptz` | UTC timestamp, not null |
 | `summary` | TEXT | Gemini summary markdown/text |
+| `raw_text` | TEXT | Exact extracted text slice sent to Gemini (up to 50,000 chars) |
 
 ### `vote_decisions`
 

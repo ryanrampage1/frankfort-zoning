@@ -8,7 +8,8 @@ create table if not exists public.processed_documents (
     doc_type text not null check (doc_type in ('agenda', 'packet', 'minutes')),
     meeting_date text,
     processed_at timestamptz not null default timezone('utc', now()),
-    summary text
+    summary text,
+    raw_text text
 );
 
 create index if not exists idx_processed_documents_processed_at

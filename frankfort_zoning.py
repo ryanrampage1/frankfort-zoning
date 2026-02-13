@@ -24,6 +24,7 @@ CDN_BASE = "https://cms9files.revize.com/villageoffrankfortil/"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPORTS_DIR = os.path.join(SCRIPT_DIR, "reports")
 DISCORD_MAX_MESSAGE_LEN = 1900
+GEMINI_TEXT_LIMIT = 50000
 SUPABASE_SCHEMA = os.environ.get("SUPABASE_SCHEMA", "public")
 SUPABASE_SETUP_HINT = "frankfort-zoning/supabase-schema.sql"
 TABLE_PROCESSED_DOCUMENTS = "processed_documents"
@@ -167,8 +168,8 @@ def is_processed(url: str) -> bool:
     return bool(rows)
 
 
-def mark_processed(url: str, doc_type: str, meeting_date: str, summary: str):
-    """Mark a document as processed and store its summary in Supabase."""
+def mark_processed(url: str, doc_type: str, meeting_date: str, summary: str, raw_text: str | None = None):
+    """Mark a document as processed and store summary/raw input text in Supabase."""
     init_db()
     url_hash = hashlib.sha256(url.encode()).hexdigest()[:16]
     payload = [{
@@ -178,6 +179,7 @@ def mark_processed(url: str, doc_type: str, meeting_date: str, summary: str):
         "meeting_date": meeting_date,
         "processed_at": utc_now_iso(),
         "summary": summary,
+        "raw_text": raw_text,
     }]
     supabase_request(
         "POST",
@@ -366,8 +368,15 @@ def generate_gemini_content(prompt: str, model_name: str = "gemini-2.5-flash") -
     return _extract_gemini_text(response)
 
 
+def text_sent_to_gemini(text: str) -> str:
+    """Return the exact text slice used in Gemini prompts."""
+    return text[:GEMINI_TEXT_LIMIT]
+
+
 def summarize_with_gemini(text: str, doc_type: str) -> str:
-    """Use Gemini 2.0 Flash to summarize the document."""
+    """Use Gemini 2.5 Flash to summarize the document."""
+    prompt_text = text_sent_to_gemini(text)
+
     if doc_type in ("agenda", "packet"):
         prompt = f"""You are summarizing a government meeting agenda/packet for the Frankfort IL Plan Commission and Zoning Board.
 
@@ -380,7 +389,7 @@ Provide a TL;DR summary of the upcoming meeting items. Include:
 Keep it concise but informative. Use bullet points.
 
 Document text:
-{text[:50000]}"""
+{prompt_text}"""
     else:  # minutes
         prompt = f"""You are summarizing official meeting minutes for the Frankfort IL Plan Commission and Zoning Board.
 
@@ -394,7 +403,7 @@ Provide a digest of what happened at the meeting. Include:
 Keep it concise but capture all important outcomes. Use bullet points.
 
 Document text:
-{text[:50000]}"""
+{prompt_text}"""
 
     return generate_gemini_content(prompt, model_name="gemini-2.5-flash")
 
@@ -462,15 +471,17 @@ def process_new_documents(doc_types: list[str] = None, dry_run: bool = False,
         try:
             print(f"    Downloading PDF...")
             text = download_pdf(url)
+            raw_text = None
 
             if not text.strip():
                 print(f"    [WARN] No text extracted from PDF")
                 summary = "(No text could be extracted from this PDF)"
             else:
                 print(f"    Extracted {len(text)} characters, summarizing with Gemini...")
+                raw_text = text_sent_to_gemini(text)
                 summary = summarize_with_gemini(text, doc["doc_type"])
 
-            mark_processed(url, doc["doc_type"], doc["meeting_date"], summary)
+            mark_processed(url, doc["doc_type"], doc["meeting_date"], summary, raw_text=raw_text)
 
             # Save report to file
             report_path = save_report(doc["doc_type"], doc["meeting_date"], summary, url)
