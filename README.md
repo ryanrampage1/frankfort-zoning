@@ -10,6 +10,9 @@ pip3 install requests beautifulsoup4 pdfplumber google-generativeai
 
 # Set your Gemini API key
 export GEMINI_API_KEY='your-key-here'
+
+# Optional: Discord webhook for notifications
+export DISCORD_WEBHOOK_URL='https://discord.com/api/webhooks/...'
 ```
 
 ## Usage
@@ -32,6 +35,14 @@ python3 frankfort_zoning.py check --since 2025-01-01
 
 # Limit number of documents
 python3 frankfort_zoning.py check --limit 10
+
+# Send notifications to Discord (or set DISCORD_WEBHOOK_URL env var)
+python3 frankfort_zoning.py check --discord-webhook-url 'https://discord.com/api/webhooks/...'
+```
+
+### One-shot runner from repo root
+```bash
+./scripts/frankfort-zoning-check.sh check
 ```
 
 ### Analyze historical vote outcomes (approve vs reject)
@@ -131,3 +142,18 @@ Constraints/indexes on `vote_decisions`:
 - **Packets disabled by default** - they're large (50+ pages). Use `--type all` to include.
 - **Idempotent** - safe to run repeatedly, skips already-processed files
 - **Reports tracked in git** - provides historical record of zoning decisions
+- **Discord notifications are optional** - webhook posts are only sent when new documents (or processing errors) occur
+
+## GitHub Actions Daily Run (3 PM)
+
+A workflow is included at `.github/workflows/frankfort-zoning-daily.yml`.
+
+What it does:
+- Runs every day at **3:00 PM America/Chicago** (DST-safe schedule gate).
+- Executes `./scripts/frankfort-zoning-check.sh check`.
+- Sends updates to Discord via webhook.
+- Commits updated `frankfort_zoning.db` back to the branch (typically `main`) so state persists across runs.
+
+Required repository secrets:
+- `GEMINI_API_KEY`
+- `DISCORD_WEBHOOK_URL`

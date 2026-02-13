@@ -12,7 +12,6 @@ import sqlite3
 import hashlib
 import tempfile
 from datetime import datetime
-from urllib.parse import urljoin, urlparse, parse_qs
 import argparse
 
 import requests
@@ -26,6 +25,7 @@ CDN_BASE = "https://cms9files.revize.com/villageoffrankfortil/"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(SCRIPT_DIR, "frankfort_zoning.db")
 REPORTS_DIR = os.path.join(SCRIPT_DIR, "reports")
+DISCORD_MAX_MESSAGE_LEN = 1900
 
 os.makedirs(REPORTS_DIR, exist_ok=True)
 
@@ -425,6 +425,53 @@ def reset_db():
     return count
 
 
+def send_discord_update(results: list[dict], webhook_url: str) -> bool:
+    """Send a Discord webhook message for new documents or processing errors."""
+    processed = [r for r in results if r.get("status") == "processed"]
+    errors = [r for r in results if r.get("status") == "error"]
+
+    if not processed and not errors:
+        print("No new documents/errors; skipping Discord notification.")
+        return False
+
+    lines = [
+        f"Frankfort Zoning monitor update ({datetime.now().strftime('%Y-%m-%d %H:%M')})",
+        f"New documents: {len(processed)} | Errors: {len(errors)}",
+        ""
+    ]
+
+    for item in processed[:25]:
+        lines.append(
+            f"- [{item['doc_type'].upper()}] {item['meeting_date']} | <{item['url']}>"
+        )
+
+    if len(processed) > 25:
+        lines.append(f"- ... and {len(processed) - 25} more new documents")
+
+    if errors:
+        lines.append("")
+        lines.append("Errors:")
+        for item in errors[:10]:
+            lines.append(
+                f"- [{item['doc_type'].upper()}] {item['meeting_date']} | {item['error'][:120]}"
+            )
+        if len(errors) > 10:
+            lines.append(f"- ... and {len(errors) - 10} more errors")
+
+    content = "\n".join(lines).strip()
+    if len(content) > DISCORD_MAX_MESSAGE_LEN:
+        content = content[:DISCORD_MAX_MESSAGE_LEN - 40].rstrip() + "\n... (truncated)"
+
+    response = requests.post(
+        webhook_url,
+        json={"content": content},
+        timeout=30
+    )
+    response.raise_for_status()
+    print("[OK] Discord notification sent")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Frankfort Plan Commission / Zoning Board document monitor"
@@ -453,6 +500,12 @@ def main():
         "--since",
         type=str,
         help="Only process documents from this date onwards (YYYY-MM-DD)"
+    )
+    check_parser.add_argument(
+        "--discord-webhook-url",
+        type=str,
+        default=os.environ.get("DISCORD_WEBHOOK_URL"),
+        help="Discord webhook URL for notifications (or set DISCORD_WEBHOOK_URL env var)"
     )
 
     # List command
@@ -508,6 +561,12 @@ def main():
                 print()
         else:
             print("\nNo new documents to process.")
+
+        if not args.dry_run and args.discord_webhook_url:
+            try:
+                send_discord_update(results, args.discord_webhook_url)
+            except Exception as e:
+                print(f"[WARN] Failed to send Discord notification: {e}")
 
     elif args.command == "list":
         list_processed(limit=args.limit)
