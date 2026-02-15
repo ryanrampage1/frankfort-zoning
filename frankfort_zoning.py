@@ -24,6 +24,7 @@ CDN_BASE = "https://cms9files.revize.com/villageoffrankfortil/"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPORTS_DIR = os.path.join(SCRIPT_DIR, "reports")
 DISCORD_MAX_MESSAGE_LEN = 1900
+DISCORD_MAX_SUMMARY_POSTS = 25
 GEMINI_TEXT_LIMIT = 50000
 SUPABASE_SCHEMA = os.environ.get("SUPABASE_SCHEMA", "public")
 SUPABASE_SETUP_HINT = "frankfort-zoning/supabase-schema.sql"
@@ -626,16 +627,51 @@ def send_discord_update(results: list[dict], webhook_url: str) -> bool:
         if len(errors) > 10:
             lines.append(f"- ... and {len(errors) - 10} more errors")
 
-    content = "\n".join(lines).strip()
-    if len(content) > DISCORD_MAX_MESSAGE_LEN:
-        content = content[:DISCORD_MAX_MESSAGE_LEN - 40].rstrip() + "\n... (truncated)"
+    def post_message(content: str):
+        if len(content) > DISCORD_MAX_MESSAGE_LEN:
+            content = content[:DISCORD_MAX_MESSAGE_LEN - 40].rstrip() + "\n... (truncated)"
+        response = requests.post(
+            webhook_url,
+            json={"content": content},
+            timeout=30
+        )
+        response.raise_for_status()
 
-    response = requests.post(
-        webhook_url,
-        json={"content": content},
-        timeout=30
-    )
-    response.raise_for_status()
+    status_content = "\n".join(lines).strip()
+    post_message(status_content)
+
+    for item in processed[:DISCORD_MAX_SUMMARY_POSTS]:
+        doc_type = (item.get("doc_type") or "unknown").upper()
+        meeting_date = item.get("meeting_date") or "unknown"
+        url = item.get("url") or ""
+        summary = (item.get("summary") or "").strip() or "(No summary generated)"
+
+        header = "\n".join([
+            "============================================================",
+            "NEW DOCUMENT SUMMARIES",
+            "============================================================",
+            "",
+            f"[{doc_type}] Meeting Date: {meeting_date}",
+            f"URL: <{url}>",
+            "----------------------------------------",
+            "",
+        ])
+        available_for_summary = DISCORD_MAX_MESSAGE_LEN - len(header)
+        if available_for_summary <= 0:
+            content = header
+        elif len(summary) > available_for_summary:
+            truncated = summary[:max(1, available_for_summary - 18)].rstrip()
+            content = f"{header}{truncated}\n... (truncated)"
+        else:
+            content = f"{header}{summary}"
+
+        post_message(content)
+
+    if len(processed) > DISCORD_MAX_SUMMARY_POSTS:
+        post_message(
+            f"Additional new document summaries omitted: {len(processed) - DISCORD_MAX_SUMMARY_POSTS}"
+        )
+
     print("[OK] Discord notification sent")
     return True
 

@@ -162,7 +162,7 @@ Constraints/indexes on `vote_decisions`:
 - **Packets disabled by default** - they're large (50+ pages). Use `--type all` to include.
 - **Idempotent** - safe to run repeatedly, skips already-processed files
 - **Reports tracked in git** - provides historical record of zoning decisions
-- **Discord notifications are optional** - webhook posts are only sent when new documents (or processing errors) occur
+- **Discord notifications are optional** - webhook posts are only sent when new documents (or processing errors) occur, and include new-document summaries
 
 ## GitHub Actions Daily Run (3 PM)
 
